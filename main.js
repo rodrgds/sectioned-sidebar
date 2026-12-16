@@ -10,12 +10,16 @@ const {
   Setting,
   TFile,
   TFolder,
+  getIconIds,
   getLanguage,
   normalizePath,
   setIcon,
 } = require("obsidian");
 
 const VIEW_TYPE = "sectioned-sidebar-view";
+const DRAG_MIME = "application/x-sectioned-sidebar-item";
+const DEFAULT_HIDDEN_PATTERNS = ["*.published.json"];
+const CLEAN_EXTENSIONS = new Set(["md", "base", "canvas", "planner"]);
 const LEADING_EMOJI_RE = /^((?:\p{Regional_Indicator}{2}|\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\uFE0E)?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\uFE0E)?)*)\s*/u;
 const LANGUAGE_OPTIONS = new Set(["auto", "zh", "en"]);
 const DEFAULT_SECTIONS = [
@@ -167,6 +171,17 @@ const TRANSLATIONS = {
     expandFolder: "Expand folder",
     moveToSection: "Move to “{name}”",
     removeFromNavigation: "Remove from navigation",
+    setIcon: "Set icon",
+    setDisplayName: "Set display name",
+    setDisplayNameTitle: "Display name for “{name}”",
+    setDisplayNameDesc: "Only changes how this item appears in the sidebar. Leave blank to reset.",
+    setDisplayNamePlaceholder: "Leave blank to use file name",
+    searchIcon: "Search Lucide icons…",
+    resetIcon: "Reset to default icon",
+    hideExtensions: "Hide file extensions",
+    hideExtensionsDesc: "Show clean names without .md, .base, .canvas, or .planner extensions.",
+    hiddenPatterns: "Hidden files and folders",
+    hiddenPatternsDesc: "One pattern per line (* matches any characters), matched against file names or vault paths (e.g. *.published.json).",
     settingsIntro: "Top-level sections exist only in navigation and do not change real file paths. Their items always point to real folders or notes in the vault.",
     language: "Language",
     languageDesc: "Follow Obsidian or choose the plugin interface language. Custom section names are never translated.",
@@ -226,6 +241,52 @@ function uniquePaths(paths) {
   return [...new Set(paths.filter(Boolean))];
 }
 
+function globToRegex(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+function compilePatterns(patterns) {
+  return (patterns || [])
+    .map((p) => String(p || "").trim())
+    .filter(Boolean)
+    .map((raw) => ({ raw, hasSlash: raw.includes("/"), regex: globToRegex(raw) }));
+}
+
+function isEmojiIcon(value) {
+  return typeof value === "string" && LEADING_EMOJI_RE.test(value.trim());
+}
+
+class IconSuggestModal extends FuzzySuggestModal {
+  constructor(app, plugin, itemPath) {
+    super(app);
+    this.plugin = plugin;
+    this.itemPath = itemPath;
+    this.setPlaceholder(this.plugin.t("searchIcon"));
+  }
+
+  getItems() {
+    const ids = typeof getIconIds === "function" ? getIconIds() : Object.keys(ICON_CHOICES);
+    return ["__reset__", ...ids.filter((id) => !id.startsWith("lucide-")).sort()];
+  }
+
+  getItemText(iconId) {
+    return iconId === "__reset__" ? this.plugin.t("resetIcon") : iconId;
+  }
+
+  renderSuggestion(match, el) {
+    const iconId = match.item;
+    el.addClass("sectioned-sidebar-icon-suggestion");
+    const slot = el.createSpan({ cls: "sectioned-sidebar-slot" });
+    setIcon(slot, iconId === "__reset__" ? "rotate-ccw" : iconId);
+    el.createSpan({ text: iconId === "__reset__" ? this.plugin.t("resetIcon") : iconId });
+  }
+
+  onChooseItem(iconId) {
+    void this.plugin.setItemIcon(this.itemPath, iconId === "__reset__" ? null : iconId);
+  }
+}
+
 class NameModal extends Modal {
   constructor(app, options) {
     super(app);
@@ -266,7 +327,7 @@ class NameModal extends Modal {
 
     const submit = async () => {
       const trimmed = value.trim();
-      if (!trimmed) {
+      if (!trimmed && !this.options.allowEmpty) {
         new Notice(t("nameRequired"));
         return;
       }
@@ -325,6 +386,7 @@ class VaultItemSuggestModal extends FuzzySuggestModal {
       .getAllLoadedFiles()
       .filter((item) => item.path !== "/")
       .filter((item) => item instanceof TFolder || item instanceof TFile)
+      .filter((item) => !this.plugin.isHidden(item))
       .filter((item) => !item.path.startsWith("_raw/") && !item.path.startsWith("_assets/"))
       .filter((item) => !existing.has(item.path))
       .sort((left, right) => {
@@ -410,7 +472,7 @@ class SectionedSidebarView extends ItemView {
     sectionEl.dataset.sectionId = section.id;
 
     const header = sectionEl.createDiv({
-      cls: "sectioned-sidebar-row sectioned-sidebar-section-header",
+      cls: `sectioned-sidebar-row sectioned-sidebar-section-header${section.collapsed ? " is-collapsed" : ""}`,
       attr: { role: "button", tabindex: "0", "aria-expanded": String(!section.collapsed) },
     });
 
@@ -446,6 +508,20 @@ class SectionedSidebarView extends ItemView {
     header.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       this.openSectionMenu(section, event);
+    });
+    header.addEventListener("dragover", (event) => {
+      if (!event.dataTransfer?.types.includes(DRAG_MIME)) return;
+      event.preventDefault();
+      header.addClass("is-drop-target");
+    });
+    header.addEventListener("dragleave", () => header.removeClass("is-drop-target"));
+    header.addEventListener("drop", (event) => {
+      header.removeClass("is-drop-target");
+      const raw = event.dataTransfer?.getData(DRAG_MIME);
+      if (!raw) return;
+      event.preventDefault();
+      const payload = JSON.parse(raw);
+      void this.plugin.dropPinnedItem(payload.sectionId, payload.path, section.id, null);
     });
 
     if (section.collapsed) return;
@@ -485,7 +561,10 @@ class SectionedSidebarView extends ItemView {
     const isFolder = item instanceof TFolder;
     const isExpanded = isFolder && this.plugin.isFolderExpanded(item.path);
     const activeFile = this.app.workspace.getActiveFile();
-    const isActive = item instanceof TFile && activeFile?.path === item.path;
+    const activeViewType = this.app.workspace.activeLeaf?.view?.getViewType?.();
+    const isActive =
+      item instanceof TFile &&
+      (activeFile?.path === item.path || (activeViewType === "paper-planner" && item.extension === "planner"));
     const containsActive = isFolder && activeFile?.path.startsWith(`${item.path}/`);
 
     const row = parent.createDiv({
@@ -513,6 +592,31 @@ class SectionedSidebarView extends ItemView {
     row.createSpan({ cls: "sectioned-sidebar-row-label", text: presentation.label });
 
     if (pinnedRoot) {
+      row.draggable = true;
+      row.addEventListener("dragstart", (event) => {
+        row.addClass("is-dragging");
+        event.dataTransfer?.setData(DRAG_MIME, JSON.stringify({ sectionId: section.id, path: item.path }));
+        event.dataTransfer?.setData("text/plain", item.path);
+      });
+      row.addEventListener("dragend", () => row.removeClass("is-dragging"));
+      row.addEventListener("dragover", (event) => {
+        if (!event.dataTransfer?.types.includes(DRAG_MIME)) return;
+        event.preventDefault();
+        const box = row.getBoundingClientRect();
+        const after = event.clientY > box.top + box.height / 2;
+        row.toggleClass("is-drop-before", !after);
+        row.toggleClass("is-drop-after", after);
+      });
+      row.addEventListener("dragleave", () => row.removeClass("is-drop-before", "is-drop-after"));
+      row.addEventListener("drop", (event) => {
+        const after = row.hasClass("is-drop-after");
+        row.removeClass("is-drop-before", "is-drop-after");
+        const raw = event.dataTransfer?.getData(DRAG_MIME);
+        if (!raw) return;
+        event.preventDefault();
+        const payload = JSON.parse(raw);
+        void this.plugin.dropPinnedItem(payload.sectionId, payload.path, section.id, item.path, after);
+      });
       const actions = row.createDiv({ cls: "sectioned-sidebar-row-actions" });
       this.createIconButton(actions, "more-horizontal", this.plugin.t("manageItem", { name: item.name }), (event) => {
         event.stopPropagation();
@@ -548,33 +652,43 @@ class SectionedSidebarView extends ItemView {
   }
 
   sortedChildren(folder) {
-    return [...folder.children].sort((left, right) => {
-      if (left instanceof TFolder && right instanceof TFile) return -1;
-      if (left instanceof TFile && right instanceof TFolder) return 1;
-      return left.name.localeCompare(right.name, this.plugin.getSortLocale(), { numeric: true });
-    });
+    return [...folder.children]
+      .filter((child) => !this.plugin.isHidden(child))
+      .sort((left, right) => {
+        if (left instanceof TFolder && right instanceof TFile) return -1;
+        if (left instanceof TFile && right instanceof TFolder) return 1;
+        return left.name.localeCompare(right.name, this.plugin.getSortLocale(), { numeric: true });
+      });
   }
 
   labelForItem(item) {
+    const custom = this.plugin.settings.itemLabels?.[item.path];
+    if (custom) return custom;
+    if (item instanceof TFile && this.plugin.settings.hideExtensions && CLEAN_EXTENSIONS.has(item.extension)) {
+      return item.basename;
+    }
     return item.name;
   }
 
   presentationForItem(item, expanded) {
     const rawLabel = this.labelForItem(item);
+    const customIcon = this.plugin.settings.itemIcons?.[item.path];
     const emojiMatch = rawLabel.match(LEADING_EMOJI_RE);
+    const customEmoji = isEmojiIcon(customIcon) ? customIcon.trim() : null;
     return {
-      emoji: emojiMatch?.[1] || null,
+      emoji: customEmoji || emojiMatch?.[1] || null,
       label: emojiMatch ? rawLabel.slice(emojiMatch[0].length) || rawLabel : rawLabel,
-      icon: this.iconForItem(item, expanded),
+      icon: customIcon && !customEmoji ? customIcon : this.iconForItem(item, expanded),
     };
   }
 
   iconForItem(item, expanded) {
     if (item instanceof TFolder) return expanded ? "folder-open" : "folder";
+    if (item.extension === "planner") return "calendar-days";
     if (item.extension === "base") return "table-2";
     if (item.extension === "canvas") return "layout-dashboard";
     if (item.extension === "pdf") return "file-text";
-    return "file";
+    return "file-text";
   }
 
   openAddMenu(section, event) {
@@ -755,6 +869,20 @@ class SectionedSidebarView extends ItemView {
     });
 
     const inNavigationSection = (entry) => entry.setSection?.("sectioned-sidebar") || entry;
+    menu.addItem((entry) => {
+      inNavigationSection(entry);
+      return entry
+        .setTitle(this.plugin.t("setIcon"))
+        .setIcon("smile")
+        .onClick(() => new IconSuggestModal(this.app, this.plugin, path).open());
+    });
+    menu.addItem((entry) => {
+      inNavigationSection(entry);
+      return entry
+        .setTitle(this.plugin.t("setDisplayName"))
+        .setIcon("tag")
+        .onClick(() => this.plugin.promptItemLabel(item));
+    });
     if (item instanceof TFolder) {
       menu.addItem((entry) => {
         inNavigationSection(entry);
@@ -837,6 +965,34 @@ class SectionedSidebarSettingTab extends PluginSettingTab {
           await this.plugin.persist();
         })
       );
+
+    new Setting(containerEl)
+      .setName(this.plugin.t("hideExtensions"))
+      .setDesc(this.plugin.t("hideExtensionsDesc"))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.hideExtensions).onChange(async (value) => {
+          this.plugin.settings.hideExtensions = value;
+          await this.plugin.persist();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(this.plugin.t("hiddenPatterns"))
+      .setDesc(this.plugin.t("hiddenPatternsDesc"))
+      .addTextArea((area) => {
+        area
+          .setPlaceholder("*.published.json")
+          .setValue((this.plugin.settings.hiddenPatterns || []).join("\n"))
+          .onChange(async (value) => {
+            this.plugin.settings.hiddenPatterns = value
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+            this.plugin.compiledHidden = compilePatterns(this.plugin.settings.hiddenPatterns);
+            await this.plugin.persist();
+          });
+        area.inputEl.rows = 4;
+      });
 
     new Setting(containerEl).setName(this.plugin.t("topLevelSections")).setHeading();
     for (const section of this.plugin.settings.sections) {
@@ -931,6 +1087,7 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
     });
 
     this.registerEvent(this.app.workspace.on("file-open", () => this.refreshView()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshView()));
     this.registerEvent(this.app.vault.on("create", () => this.refreshView()));
     this.registerEvent(
       this.app.vault.on("delete", (item) => {
@@ -951,10 +1108,18 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
   async loadSettings() {
     const stored = await this.loadData();
     const language = LANGUAGE_OPTIONS.has(stored?.language) ? stored.language : "auto";
+    const hideExtensions = stored?.hideExtensions !== false;
+    const hiddenPatterns = Array.isArray(stored?.hiddenPatterns) ? stored.hiddenPatterns : [...DEFAULT_HIDDEN_PATTERNS];
+    const itemIcons = stored?.itemIcons && typeof stored.itemIcons === "object" ? { ...stored.itemIcons } : {};
+    const itemLabels = stored?.itemLabels && typeof stored.itemLabels === "object" ? { ...stored.itemLabels } : {};
     if (stored?.sections?.length) {
       this.settings = {
         language,
         autoOpen: stored.autoOpen !== false,
+        hideExtensions,
+        hiddenPatterns,
+        itemIcons,
+        itemLabels,
         expandedFolders: uniquePaths(stored.expandedFolders || []),
         sections: stored.sections.map((section) => ({
           id: section.id || createId(),
@@ -969,6 +1134,7 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
       await this.saveData(this.settings);
     }
     this.expandedFolders = new Set(this.settings.expandedFolders || []);
+    this.compiledHidden = compilePatterns(this.settings.hiddenPatterns);
   }
 
   createDefaultSettings(language = "auto") {
@@ -982,6 +1148,10 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
     return {
       language,
       autoOpen: true,
+      hideExtensions: true,
+      hiddenPatterns: [...DEFAULT_HIDDEN_PATTERNS],
+      itemIcons: {},
+      itemLabels: {},
       expandedFolders: [],
       sections: DEFAULT_SECTIONS.map((section) => ({
         id: createId(),
@@ -991,6 +1161,55 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
         items: section.includeRootFolders ? privateFolders : [],
       })),
     };
+  }
+
+  isHidden(item) {
+    if (!this.compiledHidden?.length) return false;
+    return this.compiledHidden.some((p) => p.regex.test(p.hasSlash ? item.path : item.name));
+  }
+
+  async setItemIcon(path, icon) {
+    if (!this.settings.itemIcons) this.settings.itemIcons = {};
+    if (icon) this.settings.itemIcons[path] = icon;
+    else delete this.settings.itemIcons[path];
+    await this.persist();
+  }
+
+  promptItemLabel(item) {
+    new NameModal(this.app, {
+      t: (key, variables) => this.t(key, variables),
+      title: this.t("setDisplayNameTitle", { name: item.name }),
+      description: this.t("setDisplayNameDesc"),
+      label: this.t("name"),
+      initialValue: this.settings.itemLabels?.[item.path] || "",
+      placeholder: this.t("setDisplayNamePlaceholder"),
+      allowEmpty: true,
+      confirmText: this.t("save"),
+      onSubmit: async (label) => {
+        if (!this.settings.itemLabels) this.settings.itemLabels = {};
+        if (label) this.settings.itemLabels[item.path] = label;
+        else delete this.settings.itemLabels[item.path];
+        await this.persist();
+      },
+    }).open();
+  }
+
+  async dropPinnedItem(sourceSectionId, path, targetSectionId, targetPath, after = false) {
+    const source = this.getSection(sourceSectionId);
+    const target = this.getSection(targetSectionId);
+    if (!source || !target) return;
+    if (source === target && path === targetPath) return;
+    source.items = (source.items || []).filter((p) => p !== path);
+    const next = (target.items || []).filter((p) => p !== path);
+    if (targetPath === null) {
+      next.push(path);
+    } else {
+      const idx = next.indexOf(targetPath);
+      if (idx < 0) next.push(path);
+      else next.splice(after ? idx + 1 : idx, 0, path);
+    }
+    target.items = uniquePaths(next);
+    await this.persist();
   }
 
   resolveLanguage(mode = this.settings?.language || "auto") {
@@ -1271,6 +1490,23 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
         changed = true;
       } else expanded.add(path);
     }
+    const remapRecord = (record) => {
+      if (!record) return record;
+      const out = {};
+      for (const [key, val] of Object.entries(record)) {
+        if (key === oldPath) {
+          changed = true;
+          out[newPath] = val;
+        } else if (key.startsWith(`${oldPath}/`)) {
+          changed = true;
+          out[`${newPath}${key.slice(oldPath.length)}`] = val;
+        } else out[key] = val;
+      }
+      return out;
+    };
+    this.settings.itemIcons = remapRecord(this.settings.itemIcons);
+    this.settings.itemLabels = remapRecord(this.settings.itemLabels);
+
     this.expandedFolders = expanded;
     if (changed) await this.persist();
     else this.refreshView();
@@ -1284,6 +1520,16 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
       const items = section.items || [];
       section.items = items.filter((path) => !isDeletedPath(path));
       if (section.items.length !== items.length) changed = true;
+    }
+
+    for (const map of [this.settings.itemIcons, this.settings.itemLabels]) {
+      if (!map) continue;
+      for (const key of Object.keys(map)) {
+        if (isDeletedPath(key)) {
+          delete map[key];
+          changed = true;
+        }
+      }
     }
 
     const expanded = new Set([...this.expandedFolders].filter((path) => !isDeletedPath(path)));
