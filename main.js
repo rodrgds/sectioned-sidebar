@@ -562,7 +562,9 @@ class SectionedSidebarView extends ItemView {
     const isFolder = item instanceof TFolder;
     const isExpanded = isFolder && this.plugin.isFolderExpanded(item.path);
     const activeFile = this.app.workspace.getActiveFile();
-    const activeViewType = this.app.workspace.activeLeaf?.view?.getViewType?.();
+    const activeViewType =
+      this.app.workspace.getMostRecentLeaf?.()?.view?.getViewType?.() ??
+      this.app.workspace.activeLeaf?.view?.getViewType?.();
     const isActive =
       item instanceof TFile &&
       (activeFile?.path === item.path || (activeViewType === "paper-planner" && item.extension === "planner"));
@@ -578,6 +580,7 @@ class SectionedSidebarView extends ItemView {
         "aria-expanded": isFolder ? String(isExpanded) : null,
       },
     });
+    row.dataset.path = item.path;
     row.setCssProps({ "--nav-depth": String(depth) });
 
     const presentation = this.presentationForItem(item, isExpanded);
@@ -648,6 +651,24 @@ class SectionedSidebarView extends ItemView {
       children.setCssProps({ "--nav-parent-depth": String(depth) });
       for (const child of this.sortedChildren(item)) {
         this.renderVaultItem(children, section, child, depth + 1, false);
+      }
+    }
+  }
+
+  updateActiveState() {
+    const activeFile = this.app.workspace.getActiveFile();
+    const activeViewType =
+      this.app.workspace.getMostRecentLeaf?.()?.view?.getViewType?.() ??
+      this.app.workspace.activeLeaf?.view?.getViewType?.();
+    for (const row of this.contentEl.querySelectorAll(".sectioned-sidebar-item")) {
+      const path = row.dataset.path;
+      if (!path) continue;
+      if (row.hasClass("is-folder")) {
+        row.toggleClass("is-active-parent", Boolean(activeFile?.path.startsWith(`${path}/`)));
+      } else {
+        const isActive =
+          activeFile?.path === path || (activeViewType === "paper-planner" && path.endsWith(".planner"));
+        row.toggleClass("is-active", Boolean(isActive));
       }
     }
   }
@@ -1087,8 +1108,8 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
       },
     });
 
-    this.registerEvent(this.app.workspace.on("file-open", () => this.refreshView()));
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshView()));
+    this.registerEvent(this.app.workspace.on("file-open", () => this.refreshActiveState()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.refreshActiveState()));
     this.registerEvent(this.app.vault.on("create", () => this.refreshView()));
     this.registerEvent(
       this.app.vault.on("delete", (item) => {
@@ -1277,6 +1298,12 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
   refreshView() {
     for (const view of this.getNavigationViews()) {
       view.render();
+    }
+  }
+
+  refreshActiveState() {
+    for (const view of this.getNavigationViews()) {
+      view.updateActiveState();
     }
   }
 
