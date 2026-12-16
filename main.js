@@ -267,7 +267,8 @@ class IconSuggestModal extends FuzzySuggestModal {
 
   getItems() {
     const ids = typeof getIconIds === "function" ? getIconIds() : Object.keys(ICON_CHOICES);
-    return ["__reset__", ...ids.filter((id) => !id.startsWith("lucide-")).sort()];
+    const unique = [...new Set(ids.map((id) => id.replace(/^lucide-/, "")))].sort();
+    return ["__reset__", ...unique];
   }
 
   getItemText(iconId) {
