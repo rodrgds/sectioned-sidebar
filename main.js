@@ -1105,6 +1105,11 @@ module.exports = class SectionedSidebarPlugin extends Plugin {
     });
   }
 
+  async onExternalSettingsChange() {
+    await this.loadSettings();
+    this.refreshView();
+  }
+
   async loadSettings() {
     const stored = await this.loadData();
     const language = LANGUAGE_OPTIONS.has(stored?.language) ? stored.language : "auto";
